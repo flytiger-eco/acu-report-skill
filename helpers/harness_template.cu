@@ -2,14 +2,13 @@
 // harness_template.cu — starting point for a profiling harness.
 //
 // Copy this file into your run directory, e.g.:
-//     $PROFILE_RUN_DIR/harness/my_kernel_harness.cu
+//     profile/<run_name>/harness/my_kernel_harness.cu
 // and customize the sections marked with TODO(you).
 //
 // Compile with:
-//     nvcc -O2 -std=c++17 -lineinfo -arch=sm_100a \
+//     nvcc -O2 -std=c++17 -lineinfo \
+//          -arch=all \
 //          my_kernel_harness.cu -o my_kernel_harness
-//     (sm_100a: B200; sm_103a: B300 — the GPU's compute capability, see
-//      ../reference/02-harness-guide.md)
 //
 // Usage modes this template supports:
 //     ./harness --workload <path.safetensors>        # real tensor values
@@ -72,9 +71,9 @@ static void fill_f32_random(std::vector<float>& h, uint64_t seed, float scale = 
 // TODO(you): paste / include the kernel source here
 //
 //   - Include any __device__ helpers, intrinsics, and constants.
-//   - Use `extern "C"` or plain C++ — ncu picks up either.
+//   - Use `extern "C"` or plain C++ — acu picks up either.
 //   - Add explicit template instantiations for every variant you want
-//     to be able to target with `ncu -k "regex:..."`.
+//     to be able to target with `acu -k "regex:..."`.
 //
 // Example:
 //     template<int TILE_M, int TILE_N>
@@ -82,7 +81,7 @@ static void fill_f32_random(std::vector<float>& h, uint64_t seed, float scale = 
 //         // ... kernel body ...
 //     }
 //     // Explicit instantiations — without these, unused variants get stripped
-//     // and ncu's regex won't find them.
+//     // and acu's regex won't find them.
 //     template __global__ void my_kernel<64, 64>(const float*, const float*, float*, int, int, int);
 //     template __global__ void my_kernel<128, 64>(const float*, const float*, float*, int, int, int);
 // ============================================================================

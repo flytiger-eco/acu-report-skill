@@ -1,0 +1,38 @@
+# SPDX-License-Identifier: MIT
+#
+# CPU-only checks for every push and pull request. Everything here runs without
+# a PPU: the analysis helpers are exercised against a fake `acu_report`
+# (tests/fake_acu_report.py). Real-device profiling is validated manually with `acu`.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Uses the Python that ships with the runner image.
+      - name: Show Python version
+        run: python --version
+
+      - name: Syntax check helpers
+        run: python -m compileall -q helpers
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
