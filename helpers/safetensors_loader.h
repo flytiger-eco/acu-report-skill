@@ -148,8 +148,8 @@ inline std::unordered_map<std::string, StEntry> parse_header(const std::string& 
         std::string key = read_string();
         expect(':');
         skip_ws();
-        if (text[i] != '{') {
-            // Skip non-object entries like "__metadata__"
+        // "__metadata__" is a map of strings, not a tensor: skip it whatever its value looks like.
+        if (key == "__metadata__" || text[i] != '{') {
             parse_value();
             skip_ws();
             continue;

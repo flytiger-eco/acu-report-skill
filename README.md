@@ -1,157 +1,192 @@
-# ncu-report-skill
-> [!IMPORTANT]
-> This skill is maintained as a standalone submodule of
-> [Kernel Design Agents (KDA)](https://github.com/mit-han-lab/kernel-design-agents)
-> for easy installation.
->
-> For bug reports, feature requests, and discussions, please use the main KDA repository:
-> https://github.com/mit-han-lab/kernel-design-agents
+# acu-report-skill
 
-A Claude Code skill for profiling CUDA kernels with Nsight Compute on NVIDIA Blackwell (B200 / B300, sm_100 / sm_103). Covers the full workflow: get a profile target (the real code, or a standalone harness), run `ncu`, parse reports with the Python API, walk through six analysis dimensions, match patterns to a diagnosis playbook, and write an evidence-backed optimization report.
+An Agent Skill for profiling HGGC kernels with Asight Compute on ZW-M890. Covers the full workflow: build a standalone harness, run `acu`, parse reports with the Python API, walk through six analysis dimensions, match patterns to a diagnosis playbook, and write an evidence-backed optimization report.
 
-Written against Nsight Compute 2026.3.1, the newest release (CUDA 13.2 bundles 2026.1.1; the skill's commands and helpers handle both): its sets and sections, report format, rule-result API, PM-sampling series and timelines, and default clock control.
+The skill follows the standard `SKILL.md` Agent Skill format and works with any agent that supports it — including Qoder IDE, Qwen Code CLI, and OpenCode CLI. It is self-contained: reference docs, reusable helper scripts (harness template, safetensors loader, report-analysis Python), an installer that downloads `acu_report` from the official release site, and a companion ZW-M890 programming reference all ship in this repo.
 
-The skill is self-contained: reference docs, reusable helper scripts (harness template, safetensors loader, report-analysis Python), and a companion Blackwell programming reference all ship in this repo.
+---
+
+## Quick start (one sentence)
+
+No manual installation or environment setup is required. Enter the following prompt in your agent (Qoder, Qwen Code, OpenCode, etc.) to begin the analysis:
+
+```text
+Use https://github.com/flytiger-eco/acu-report-skill/ to analyze <report_name>.acurep, identify performance bottlenecks, and propose optimizations.
+```
+
+The agent follows the `SKILL.md` in that repo to run the analysis. This references the skill for the current session only; it does not install the skill into the agent. For long-term use (visible in the skill list, automatic invocation), ask the agent to install it directly:
+
+```text
+Install the skill at https://github.com/flytiger-eco/acu-report-skill/
+```
+
+If that fails, follow the Installation section below manually.
 
 ---
 
 ## What's in this repo
 
-```
+```text
 .
 ├── SKILL.md                          ← skill entry point (with YAML frontmatter)
+├── quick-start.md                    ← condensed quick-start guide (Chinese)
 ├── helpers/                          ← reusable code
+│   ├── install_acu_report.py         ← installer for acu_report (downloads the wheel for this OS)
 │   ├── harness_template.cu           ← standalone profiling harness template
 │   ├── safetensors_loader.h          ← header-only safetensors reader (no deps)
 │   ├── list_flashinfer_workloads.py  ← browse flashinfer-trace datasets
-│   ├── analyze_reports.py            ← key metrics, NCU rule results, comparisons from .ncu-rep files
-│   ├── extract_stall_hotspots.py     ← per-line stall aggregation (inline-aware with --binary)
+│   ├── analyze_reports.py            ← extract + compare key metrics from .acurep files
+│   ├── extract_stall_hotspots.py     ← per-line stall aggregation (full reports with -lineinfo)
 │   ├── plot_timeline.py              ← ASCII PM-sampling timeline plots (reveals tail effects)
-│   ├── ncu_utils.py                  ← shared Python helpers: finds ncu_report, key metric list, rules, PM series
+│   ├── acu_utils.py                  ← shared Python helpers, PPU-compatible key metric list
 │   └── README.md
 ├── reference/                        ← detailed reference docs
-│   ├── 00-directory-layout.md        ← profile directory conventions (read first)
+│   ├── 00-directory-layout.md        ← profile/ directory conventions (read first)
 │   ├── 01-workflow.md                ← end-to-end profiling checklist
-│   ├── 02-harness-guide.md           ← profiling the real code or a standalone harness
-│   ├── 03-collection.md              ← ncu command recipes
-│   ├── 04-python-api.md              ← ncu_report Python API patterns
+│   ├── 02-harness-guide.md           ← how to build a standalone profiling harness
+│   ├── 03-collection.md              ← acu command recipes
+│   ├── 04-python-api.md              ← acu_report Python API patterns
 │   ├── 05-analysis-dimensions.md     ← six analysis dimensions
 │   ├── 06-diagnosis-playbook.md      ← pattern → cause → fix
 │   ├── 07-report-template.md         ← final report structure
-│   ├── 08-metric-names.md            ← Blackwell metric names (ncu 2026.3)
-│   └── 09-common-issues.md           ← permissions, PM sampling, JIT toolchains, etc.
-└── blackwell-cuda-programming.md     ← companion reference: Blackwell programming principles
+│   ├── 08-ppu-metric-names.md        ← PPU metric name reference
+│   └── 09-common-issues.md           ← PM sampling, JIT toolchains, etc.
+└── ppu-programming.md                ← companion reference: PPU programming principles
 ```
 
 ---
 
 ## Installation
 
-Claude Code discovers skills in two locations:
+Install the **complete skill package** — `SKILL.md` plus `helpers/`, `reference/`, and the top-level docs. The workflow references helper scripts by paths relative to the skill directory, so installing `SKILL.md` alone will break it.
 
-- `~/.claude/skills/<skill_name>/SKILL.md` — **user-level**, available in every project
-- `<repo>/.claude/skills/<skill_name>/SKILL.md` — **project-level**, scoped to one repo
-
-Three ways to install this skill:
-
-### Option 1 — Symlink from a clone (recommended)
-
-Keeps the skill version-controlled and easy to update; edits in the clone are picked up instantly.
+Start by cloning the repo somewhere stable:
 
 ```bash
-# Clone somewhere stable
-git clone https://github.com/mit-han-lab/ncu-report-skill.git ~/workspace/ncu-report-skill
+git clone "https://github.com/flytiger-eco/acu-report-skill.git" ~/workspace/acu-report-skill
+```
 
-# User-level install: make the skill available in every project
-mkdir -p ~/.claude/skills
-ln -s ~/workspace/ncu-report-skill ~/.claude/skills/ncu-report-skill
+### Qoder IDE
 
-# Or project-level install: scope to one repo
+Two ways to install: place the skill directory yourself, or import it through the IDE.
+
+**Option A — Directory install**
+
+Put the complete skill folder at one of these locations:
+
+- `~/.qoder/skills/acu-report-skill/` — **user-level**, available in every project
+- `<repo>/.qoder/skills/acu-report-skill/` — **project-level**, scoped to one repo
+
+```bash
+# User-level install
+mkdir -p ~/.qoder/skills
+cp -r ~/workspace/acu-report-skill ~/.qoder/skills/acu-report-skill
+
+# Or project-level install
 cd /path/to/other-repo
-mkdir -p .claude/skills
-ln -s ~/workspace/ncu-report-skill .claude/skills/ncu-report-skill
+mkdir -p .qoder/skills
+cp -r ~/workspace/acu-report-skill .qoder/skills/acu-report-skill
 ```
 
-Pull updates with `cd ~/workspace/ncu-report-skill && git pull`. The symlinks pick up the new content automatically.
+After installing, restart Qoder IDE, then type `/` in the chat input — `acu-report-skill` should appear in the loaded skills list.
 
-### Option 2 — Copy into place
+**Option B — Import through the IDE**
 
-If you prefer a static copy over a symlink:
+Use Qoder's skills & commands import entry to import the complete skill package (the folder containing `SKILL.md`, `helpers/`, and `reference/`). The import creates a static copy: when the repo is updated, re-import the package to refresh the installed skill.
+
+### Qwen Code CLI
+
+Copy or symlink the complete skill folder into one of these locations:
+
+- `~/.qwen/skills/acu-report-skill/` — **personal**, available in every project
+- `<repo>/.qwen/skills/acu-report-skill/` — **project-level**, can be checked into git and shared with teammates
 
 ```bash
-git clone https://github.com/mit-han-lab/ncu-report-skill.git /tmp/ncu
-mkdir -p ~/.claude/skills
-cp -r /tmp/ncu ~/.claude/skills/ncu-report-skill
-```
+# Personal install via symlink — edits in the clone are picked up automatically
+mkdir -p ~/.qwen/skills
+ln -s ~/workspace/acu-report-skill ~/.qwen/skills/acu-report-skill
 
-### Option 3 — Git submodule (for a project-level install committed alongside the repo)
-
-```bash
+# Or project-level install
 cd /path/to/other-repo
-git submodule add https://github.com/mit-han-lab/ncu-report-skill.git .claude/skills/ncu-report-skill
-git commit -m "Add ncu-report-skill as a submodule"
+mkdir -p .qwen/skills
+ln -s ~/workspace/acu-report-skill .qwen/skills/acu-report-skill
 ```
+
+A plain copy (`cp -r ~/workspace/acu-report-skill ~/.qwen/skills/acu-report-skill`) works too if you prefer a static install.
+
+Skills in these directories are discovered automatically in normal sessions. Verify with `/skills` (opens the skills panel), or invoke the skill directly with `/acu-report-skill`.
+
+### OpenCode CLI
+
+OpenCode discovers skills in:
+
+- `~/.config/opencode/skills/acu-report-skill/` — **global**, available in every project
+- `<repo>/.opencode/skills/acu-report-skill/` — **project-level**, scoped to one repo
+
+Clone or copy the complete skill package into place (use a real directory; symlink support is not guaranteed):
+
+```bash
+# Global install: clone directly into the skills directory
+mkdir -p ~/.config/opencode/skills
+git clone "https://github.com/flytiger-eco/acu-report-skill.git" \
+    ~/.config/opencode/skills/acu-report-skill
+
+# Or project-level install
+cd /path/to/other-repo
+mkdir -p .opencode/skills
+cp -r ~/workspace/acu-report-skill .opencode/skills/acu-report-skill
+```
+
+The directory name determines the skill ID — keep it `acu-report-skill`. The agent loads the skill automatically when relevant; to load it explicitly, mention `@acu-report-skill` in your prompt. Start a new session after installing and verify the skill is available there.
 
 ---
 
-## How Claude uses this skill
+## How the agent uses this skill
 
-Once installed at `~/.claude/skills/ncu-report-skill/` (or project-level), Claude Code will:
+Once installed, the agent will:
 
-1. Advertise the skill's name + description in the system reminder of new conversations.
-2. Let the user invoke it manually via `/ncu-report-skill` or let the model invoke it with the Skill tool when the conversation matches the `description` triggers.
+1. Advertise the skill's name + description so it can be triggered automatically when the conversation matches the `description` (profiling a kernel, diagnosing bottlenecks, reading an `acu` report, writing an optimization plan).
+2. Let the user invoke it manually — `/acu-report-skill` in Qoder IDE and Qwen Code, `@acu-report-skill` in OpenCode.
 
-When invoked, Claude reads `SKILL.md`, follows its workflow (phases 0 → 6 in `reference/01-workflow.md`), and uses the helper scripts in `helpers/` as needed.
-
----
-
-## Running the helpers directly (no Claude needed)
-
-The Python helpers work standalone for any `.ncu-rep` / `.ncu-repz` you have:
-
-```bash
-# The helpers find ncu_report from the ncu on PATH; this prints where
-python3 ~/.claude/skills/ncu-report-skill/helpers/ncu_utils.py
-
-# The run directory holding reports/
-export RUN=<your profile root>/myrun
-
-# Extract key metrics from one or more reports
-python3 ~/.claude/skills/ncu-report-skill/helpers/analyze_reports.py \
-    --run-dir "$RUN" \
-    --report "$RUN/reports/full_<tag>.ncu-rep" --tag <tag>
-
-# Per-line stall hotspots (--set full has the source counters; --binary for inlined code)
-python3 ~/.claude/skills/ncu-report-skill/helpers/extract_stall_hotspots.py \
-    --run-dir "$RUN" \
-    --report "$RUN/reports/full_<tag>.ncu-rep" --tag <tag>
-
-# ASCII PM-sampling timelines
-python3 ~/.claude/skills/ncu-report-skill/helpers/plot_timeline.py \
-    --run-dir "$RUN" \
-    --report "$RUN/reports/full_<tag>.ncu-rep" --tag <tag>
-
-# Browse a flashinfer-trace dataset to pick workload shapes
-export FIB_DATASET_PATH=/path/to/flashinfer-trace
-python3 ~/.claude/skills/ncu-report-skill/helpers/list_flashinfer_workloads.py \
-    --definition <your_definition_name>
-```
-
-The C++ harness template + safetensors loader live under `helpers/`; copy them into your profile run's `harness/` directory and fill in the kernel body. See `reference/02-harness-guide.md` for details.
+When invoked, the agent reads `SKILL.md`, follows its workflow (phases 0 → 6 in `reference/01-workflow.md`), and uses the helper scripts in `helpers/` as needed. The helpers are invoked by the agent within the skill workflow, not as standalone user-facing entry points.
 
 ---
 
 ## Requirements
 
-- CUDA Toolkit with `nvcc`, `cuobjdump`, `nvdisasm` (tested with 13.2)
-- Nsight Compute CLI `ncu` (tested with 2026.3.1 and 2026.1.1)
-- The `ncu_report` Python module (ships with Nsight Compute under `extras/python/`)
-- An NVIDIA GPU with permission to access performance counters (see `reference/09-common-issues.md` if `ncu` reports `ERR_NVGPUCTRPERM`)
+- SAIL SDK with `nvcc`
+- Asight Compute CLI `acu`
+- The `acu_report` Python module, obtained via either:
+  - The installer `helpers/install_acu_report.py` — downloads and installs the wheel for the current OS (macOS / Linux / Windows) from the official release site, pure stdlib
+  - `$PPU_SDK/asight/extras/python/` (if SAIL SDK is installed and includes Asight)
+  - `$ASIGHT_HOME/extras/python/` (if Asight Compute is installed standalone)
+- A PPU that the current user can access (confirm with `ppu-smi -L`)
 
-The skill is written for Blackwell (B200 / B300) metric names, but the workflow and helpers work on any CUDA GPU Nsight Compute supports. Metric names may differ on older GPUs (A100, H100) and other ncu releases — see `reference/08-metric-names.md` for guidance.
+The skill is optimized for ZW-M890 metric names. The workflow and helpers work on any PPU GPU that Asight Compute supports. See `reference/08-ppu-metric-names.md` for metric name guidance.
+
+---
+
+## Running the tests
+
+The tests in `tests/` run on a regular workstation (no PPU, no `acu_report` install): the analysis helpers are exercised against a fake `acu_report` module. They use only the Python standard library.
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+GitHub Actions runs the same tests on Ubuntu for every push and pull request (`.github/workflows/ci.yml`). Profiling on a real PPU is not covered by these tests and is verified manually.
 
 ---
 
 ## License
 
-MIT
+This project is licensed under the MIT License. The full license text is available in the LICENSE file in this repository.
+
+Copyright (c) 2026 hanlab
+Copyright © 2026 Zhejiang Runhe Cloud Intelligence Technology Co., Ltd.
+
+This project is developed by adapting a publicly available companion SDK.
+
+If this project includes third-party open source components, their license notices are provided in the corresponding component directory.
+
+This software is provided "AS IS", without warranty of any kind. See the LICENSE file for the full disclaimer and limitation of liability.

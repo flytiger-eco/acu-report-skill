@@ -1,6 +1,6 @@
 # Diagnosis Playbook — Pattern → Cause → Fix
 
-For each observed NCU signal, what does it typically mean, and what's the first fix to try? This synthesizes the Blackwell programming principles (the companion `blackwell-cuda-programming.md` at the repo root) with the profiling signals.
+For each observed acu signal, what does it typically mean, and what’s the first fix to try? This synthesizes the PPU programming principles (the companion `ppu-programming.md` at the repo root) with the profiling signals.
 
 Read this after you've gathered the metrics (via [`05-analysis-dimensions.md`](05-analysis-dimensions.md)) — here you translate metrics into diagnoses and fix directions.
 
@@ -16,18 +16,18 @@ For each *observation* below, read:
 - **Deeper fixes** — when first-line isn't enough.
 - **Exceptions** — kernel types where this pattern is actually *expected* and should be left alone.
 
-Most kernels will match 2-4 patterns simultaneously. **Rank them by magnitude** using NCU's `Est. Speedup: X%` fields (from `--page details` or `rules_<tag>.txt`) and the stall-percentage breakdown, after checking each estimate against the counters it rests on. Fix the biggest one first.
+Most kernels will match 2-4 patterns simultaneously. **Rank them by magnitude** using the stall-percentage breakdown and acu rule engine messages. Fix the biggest one first.
 
 ---
 
-## Pattern A — Small grid / SM idle
+## Pattern A — Small grid / CU idle
 
 **Signals:**
-- `launch__waves_per_multiprocessor < 0.5`
-- `launch__grid_size < device__attribute_multiprocessor_count` (e.g., 64 blocks on a 148-SM B200 / B300)
-- NCU rule: *"The grid for this launch is configured to execute only N blocks, which is less than the M multiprocessors used."* with `Est. Speedup: 50-90%`
+- `launch__waves_per_cu < 0.5`
+- `launch__grid_size < device__attribute_cu_count` (fewer blocks than CUs)
+- acu rule: *"The grid for this launch is configured to execute only N blocks, which is less than the PPU's M CUs."*
 
-**Why:** each CTA occupies at most one SM; with fewer CTAs than SMs, some SMs are completely idle throughout the kernel.
+**Why:** each CTA occupies at most one CU; with fewer CTAs than CUs, some CUs are completely idle throughout the kernel.
 
 **First-line fix:** increase grid size. Look for a dimension the kernel currently doesn't parallelize:
 - Add a split along `K` (split-K for reductions / attention).
@@ -35,14 +35,14 @@ Most kernels will match 2-4 patterns simultaneously. **Rank them by magnitude** 
 - Use Grid-stride loops so one block does multiple work units — but only if work units are cheap.
 
 **Deeper fixes:**
-- **Persistent kernel**: launch one block per SM, each block dequeues work items from an atomic counter. Good for dynamic-shape cases.
+- **Persistent kernel**: launch one block per CU, each block dequeues work items from an atomic counter. Good for dynamic-shape cases.
 - **Fuse with adjacent kernels** so more work fits in one launch.
 
 **Exceptions:**
 - LLM decode (batch=1, query_len=1) is fundamentally small. Split-K over KV length is the standard mitigation.
 - Final reduction stages of a multi-level reduction are naturally small; fuse them into the producing kernel.
 
-**Cross-ref:** Blackwell principle 1 (the companion `blackwell-cuda-programming.md` at the repo root).
+**Cross-ref:** PPU principle 1 (the companion `ppu-programming.md` at the repo root).
 
 ---
 
@@ -50,10 +50,10 @@ Most kernels will match 2-4 patterns simultaneously. **Rank them by magnitude** 
 
 **Signals:**
 - Multi-workload: `max_seq_len / avg_seq_len > 3` in input distribution.
-- Per-SM active cycles span 5-100× between slowest and fastest SM (from `--page details` distribution) — or much less when the longest CTAs start late: then the SM-activity timeline's falling edge is the signal.
+- Per-CU active cycles span 5-100× between slowest and fastest CU (from `--page details` distribution).
 - PM timeline shape: long gradual tail at the end (visible via `plot_timeline.py`).
-- `launch__waves_per_multiprocessor > 1.05` with partial last wave.
-- NCU rule: `"partial wave may account for up to X% of the total runtime"`.
+- `launch__waves_per_cu > 1.05` with partial last wave.
+- acu rule: `"partial wave may account for up to X% of the total runtime"`.
 
 **Why:** each CTA iterates some variable-size inner loop. When sequences have vastly different lengths, a few long-sequence CTAs keep running after everyone else finished.
 
@@ -69,19 +69,21 @@ Most kernels will match 2-4 patterns simultaneously. **Rank them by magnitude** 
 - Short kernels (< 10 µs) where partial-wave cost is absolute-small.
 - Workloads where you already pre-sort / pre-pack.
 
-**Cross-ref:** Blackwell principle 11.
+**Cross-ref:** PPU principle 11.
 
 ---
 
 ## Pattern C — Uncoalesced global loads
 
 **Signals:**
-- `l1tex__t_sectors_pipe_lsu_mem_global_op_ld.sum / l1tex__t_requests_pipe_lsu_mem_global_op_ld.sum` well above the ideal for the load width (4 for 4-byte loads, 8 for 8-byte `LDG.E.64`, 16 for 16-byte `LDG.E.128`).
-- NCU rule: *"uncoalesced global accesses resulting in N excessive sectors (X% of the total)"*.
-- NCU rule: *"On average, only Y of the 32 bytes transmitted per sector are utilized"*.
-- Primary stall reason on the offending load line is `long_scoreboard`.
+- `sass__bytes_per_sector_mem_global_op_ld < 48` (ideal is 64; 64B sector). Treat `< 32` as severe — less than half of each sector utilized.
+- acu rule: *"uncoalesced global accesses resulting in a total of N excessive cachelines (X% of the total cachelines)"*.
+- acu rule: *"On average, only Y of the 64 bytes transmitted per transaction are utilized"*.
+- Primary stall reason on the offending load line is `vmem_dependency`.
 
-**Why:** lanes in a warp access non-contiguous addresses; hardware fetches extra sectors that only a few lanes use.
+> **Availability:** `sass__bytes_per_sector_mem_global_op_ld` is a newly added metric — reports captured with older acu versions don't have it (query returns `None`). Fallback: compute `kvd__transactions_pipe_lsu_mem_global_op_ld.sum / ws__inst_executed_op_vmem_ld.sum` and compare against the **width-weighted** ideal — 2 for `b32`, 4 for `b32x2`, 8 for `b32x4`. The naive "ideal = 2" check false-positives on vectorized kernels (a pure-`b32x4` kernel ideally produces 8 transactions per instruction). Enumerate the SASS instruction mix via `action.sass()` (`vmem.ld.*` opcodes × `warp_executed_count`) when the ratio looks suspicious.
+
+**Why:** lanes in a warp access non-contiguous addresses; hardware fetches extra transactions that only a few lanes use.
 
 **First-line fix:** rework the thread ↔ data mapping:
 - If current pattern is `x[lane * K + i]` (stride K), flip to `x[lane + i * 32]` (coalesced).
@@ -89,30 +91,32 @@ Most kernels will match 2-4 patterns simultaneously. **Rank them by magnitude** 
 
 **Deeper fixes:**
 - Use shared memory as a transposer: coalesced-load to shared, then arbitrary-access from shared.
-- Vectorize: replace scalar `LDG.E` with `LDG.E.64` / `LDG.E.128` (use `float2` / `float4` / `ushort2` types).
+- Vectorize: replace scalar `smem.ld` with `vmem.ld` / `vmem.ld.b32x4` (use `float2` / `float4` / `ushort2` types).
 
 **Exceptions:**
 - Gather/scatter by random index (sparse matmul, embedding lookup) — fundamentally uncoalesced. Sort the indices for locality if possible.
 - Graph / tree traversal.
 
-**Cross-ref:** Blackwell principles 2, 13.
+**Cross-ref:** PPU principles 2, 13.
 
 ---
 
 ## Pattern D — Sparse writes (low store efficiency)
 
 **Signals:**
-- `smsp__sass_average_data_bytes_per_sector_mem_global_op_st.ratio < 16` (ideal is 32).
-- `l1tex__t_sector_pipe_lsu_mem_global_op_st_hit_rate.pct` lower than expected.
+- `sass__bytes_per_sector_mem_global_op_st < 48` (ideal is 64; 64B sector). Treat `< 32` as severe — less than half of each sector utilized.
+- - `kvd__requests_store_hit_rate.pct` lower than expected.
 - Code contains patterns like `if (lane_id < K) { output[...] = ... }`.
 
-**Why:** only a subset of warp lanes write, so the L1 store buffer flushes half-empty sectors.
+> **Availability:** `sass__bytes_per_sector_mem_global_op_st` is a newly added metric — absent in older reports (returns `None`). Fallback: `kvd__transactions_pipe_lsu_mem_global_op_st.sum / ws__inst_executed_op_vmem_st.sum` against the width-weighted ideal (2 / 4 / 8 for `b32` / `b32x2` / `b32x4`) — see Pattern C's note for why the naive "ideal = 2" check misfires.
+
+**Why:** only a subset of warp lanes write, so the KVD store buffer flushes half-empty transactions.
 
 **First-line fix:** pack the write. Have the warp collectively produce `K` values first (via shuffle or shared memory reduction), then have exactly `K` contiguous lanes perform `K` consecutive writes.
 
 If `K ≥ 32`: all lanes can write; make sure the per-lane index is contiguous.
 
-If `K < 8`: consider batching multiple iterations' results into a vectorized write (e.g., 4 iterations' output packed into a single `float4`).
+If `K < 16`: consider batching multiple iterations' results into a vectorized write (e.g., 4 iterations' output packed into a single `float4`).
 
 **Deeper fixes:**
 - Write into shared memory first, then do a coalesced global store at the end of the block.
@@ -122,12 +126,11 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
 
 ---
 
-## Pattern E — Latency-bound (long-scoreboard-dominated)
+## Pattern E — Latency-bound (vmem_dependency-dominated)
 
 **Signals:**
-- `smsp__pcsamp_warps_issue_stalled_long_scoreboard / smsp__pcsamp_sample_count > 0.40`.
-- `smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active.ratio > 3`.
-- `gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed < 10%` (→ not DRAM-bandwidth-bound).
+- `pu__we_average_warps_issue_stalled_vmem_dependency_per_issue_active.ratio > 3`.
+- `dram__bytes_read.sum.pct_of_peak_sustained_elapsed < 10%` (→ not DRAM-bandwidth-bound).
 - Hotspot lines are global loads (check `stall_hotspots_<tag>.txt`).
 
 **Why:** warps issue a load, then stall waiting for it to return before the next dependent op. Usually combined with low occupancy or insufficient ILP.
@@ -135,48 +138,47 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
 **First-line fix:** increase in-flight memory requests:
 - **Unroll the load loop** so 4-8 loads are issued before any value is used. Compiler + hardware reorders.
 - **Add more independent warps** — raise occupancy (Pattern J).
-- **`cp.async` (Ampere+) / TMA (Hopper+) / tcgen05.cp (Blackwell)** for bulk async loads that don't block issue.
+- **Use asynchronous bulk copy API** for bulk loads that don't block issue.
 
 **Deeper fixes:**
 - Software pipelining: while tile N is being computed, pre-load tile N+1 into shared memory.
-- Move reused data to shared memory so subsequent loads hit L1.
+- Move reused data to shared memory — subsequent accesses become low-latency TSM loads, eliminating repeated global-memory round-trips and reducing L1 cache pressure.
 
 **Exceptions:**
 - Pointer chasing / graph traversal — data dep chain is fundamental.
 
-**Cross-ref:** Blackwell principles 7, 15.
+**Cross-ref:** PPU principles 7, 15.
 
 ---
 
 ## Pattern F — Compute-bound but not on tensor cores
 
 **Signals:**
-- `sm__inst_executed_pipe_fma.avg.pct_of_peak_sustained_active > 50%`.
-- `sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed = 0%`.
+- `cu__inst_executed_pipe_falu.avg.pct_of_peak_sustained_active > 50%`.
+- `cu__we_pipe_tensor_cycles_active.avg.pct_of_peak_sustained_elapsed = 0%`.
 - Workload is matmul-ish (GEMM, attention, conv).
 
-**Why:** kernel uses scalar FMA via the ALU pipe instead of tensor cores. On B200, tensor cores can do 16× the FMA throughput of scalar pipes for BF16→FP32.
+**Why:** kernel uses FMA via the VALU pipe instead of tensor cores. On PPU, tensor cores (TFU) provide significantly higher throughput than ALU pipes for matrix operations.
 
-**First-line fix:** use `WMMA` (Ampere+) / `wgmma` (Hopper) / `tcgen05.mma` (Blackwell). If hand-rolling is too much, use CUTLASS 4.x or cuBLAS, which are already tuned for the target arch.
+**First-line fix:** use tensor core MMA instructions. If hand-rolling is too much, use a library tuned for the target arch.
 
 **Deeper fixes:**
-- Restructure data layout to meet MMA tile-shape constraints (e.g., `m16n8k16` for BF16).
-- Use shared memory + TMA (Hopper) / TMEM (Blackwell) staging.
+- Restructure data layout to meet MMA tile-shape constraints.
 
 **Exceptions:**
 - Non-matrix workloads (reduction, sort, element-wise) — tensor cores don't help.
 - Small matrices (M, N, K < 32) — tensor-core tiles are too coarse.
 
-**Cross-ref:** Blackwell principle 10; the Blackwell doc's section on tcgen05 has PTX examples.
+**Cross-ref:** PPU principle 10.
 
 ---
 
 ## Pattern G — Atomics contention
 
 **Signals:**
-- `long_scoreboard` samples concentrate on `ATOM` / `RED` SASS instructions.
-- `lts__t_sectors_op_atom.sum` or `lts__t_sectors_op_red.sum` is large.
-- L2 throughput is high but compute throughput is low.
+- `vmem_dependency` samples concentrate on `ATOM` / `RED` instructions.
+- `llc__transactions_pipe_fabric_mem_global_op_atom.sum` is large.
+- LLC throughput is high but compute throughput is low.
 
 **Why:** many threads atomically updating few locations → serialization.
 
@@ -190,21 +192,21 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
 - Bucketing: thread writes to `output[tid % N_buckets]`, followed by a merge kernel.
 
 **Exceptions:**
-- NCCL-style communication — atomics are fundamental there.
+- PCCL-style communication — atomics are fundamental there.
 
-**Cross-ref:** Blackwell principle 12.
+**Cross-ref:** PPU principle 12.
 
 ---
 
-## Pattern H — Shared-memory bank conflicts
+## Pattern H — TSM bank conflicts
 
 **Signals:**
-- `l1tex__data_pipe_lsu_wavefronts.avg.pct_of_peak_sustained_elapsed` high for shared-mem ops.
-- `short_scoreboard` stalls concentrated on shared-memory load lines.
+- `tsm__transactions_pipe_lsu_mem_shared_op_ld.sum.pct_of_peak_sustained_elapsed` or `tsm__transactions_pipe_lsu_mem_shared_op_st.sum.pct_of_peak_sustained_elapsed` high for shared-mem ops.
+- `tsm__bank_conflicts_pipe_lsu_mem_shared_op_ld_rate.ratio` or `tsm__bank_conflicts_pipe_lsu_mem_shared_op_st_rate.ratio` high (conflict wavefronts / achieved wavefronts).
+- `tsm_ldst_dependency` stalls concentrated on TSM load lines.
 - Access pattern has regular strides that align to bank boundaries.
-- Confirm per instruction before trusting NCU's bank-conflict rule: the per-PC metrics `memory_l1_wavefronts_shared` and `memory_l1_wavefronts_shared_ideal` (and `derived__memory_l1_wavefronts_shared_excessive`) of a `--set full` report give each shared-memory instruction's actual and conflict-free wavefronts. Summed excess well below the rule's estimate means the estimate is off.
 
-**Why:** shared memory has 32 banks; same-bank accesses serialize.
+**Why:** TSM has 32 banks; same-bank accesses serialize.
 
 **First-line fix:** padding. `__shared__ float tile[32][33]` instead of `[32][32]` breaks regular bank alignment.
 
@@ -214,17 +216,17 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
 
 **Exceptions:**
 - Broadcast reads (all lanes read same address) are conflict-free.
-- Low shared-mem access volume — don't bother.
+- Low TSM access volume — don't bother.
 
-**Cross-ref:** Blackwell principle 4.
+**Cross-ref:** PPU principle 4.
 
 ---
 
 ## Pattern I — Synchronization overhead
 
 **Signals:**
-- `smsp__pcsamp_warps_issue_stalled_barrier` > 20% of samples.
-- Source hotspot line is `BAR.SYNC`.
+- `pu__pcsamp_warps_issue_stalled_sync` > 20% of samples.
+- Source hotspot line is `s.blksyn`.
 
 **Why:** `__syncthreads()` waits for the slowest warp. Combined with any per-warp work imbalance, this amplifies.
 
@@ -235,17 +237,17 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
 **Deeper fixes:**
 - Warp-specialized execution: producer warps and consumer warps with mbarrier instead of `__syncthreads`.
 
-**Cross-ref:** Blackwell principle 16.
+**Cross-ref:** PPU principle 16.
 
 ---
 
 ## Pattern J — Low achieved vs theoretical occupancy
 
 **Signals:**
-- `sm__maximum_warps_per_active_cycle_pct > 50` but `sm__warps_active.avg.pct_of_peak_sustained_active << 50`.
-- NCU rule: *"The difference between calculated theoretical (X%) and measured achieved occupancy (Y%) ..."*.
+- `cu__maximum_warps_per_active_cycle_pct > 50%` but `cu__warps_active.avg.pct_of_peak_sustained_active << 50%`.
+- acu rule: *"The difference between calculated theoretical (X%) and measured achieved occupancy (Y%) ..."*.
 
-**Why:** Theoretical occupancy is the max warps that *could* be resident. Achieved is how many are *actually* running. Gap is caused by: stalls (leaves slots empty), imbalance (some SMs empty), short kernel (warmup dominates).
+**Why:** Theoretical occupancy is the max warps that *could* be resident. Achieved is how many are *actually* running. Gap is caused by: stalls (leaves slots empty), imbalance (some CUs empty), short kernel (warmup dominates).
 
 **Reading:** if the gap is large AND Pattern B (tail effect) is present, fixing imbalance will close the gap. If no imbalance, look at stall reasons (Pattern E, H, I).
 
@@ -256,9 +258,13 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
 ## Pattern K — Register spill
 
 **Signals:**
-- `smsp__sass_inst_executed_op_local_ld.sum > 0` or `smsp__sass_inst_executed_op_local_st.sum > 0`.
-- NCU rule: *"N bytes spilled to local memory"* in Instruction Statistics.
-- `launch__registers_per_thread > 128`.
+- `ws__sass_inst_executed_mem_local_ld.sum > 0` or `ws__sass_inst_executed_mem_local_st.sum > 0`.
+- acu rule: *"register spill instructions have been identified."* in SourceCounter.
+- acu rule: *"The use of registers is restricted, resulting in register spill."* in SourceCounter.
+- acu rule: *"There is still avaliable capacity in the registers, but the stack has already been used."* in SourceCounter.
+- `launch__registers_per_thread = 128 && launch__stack_size_per_thread > 0`.
+- `launch__stack_size_per_thread > 0 && launch__registers_per_thread > 254`.
+- `launch__stack_size_per_thread > 0 && (128 < launch__registers_per_thread < 254)`.
 
 **Why:** compiler couldn't fit all live variables in registers, spilled some to local memory (which is DRAM-backed).
 
@@ -271,44 +277,34 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
 **Exceptions:**
 - Large fused kernels (FlashAttention) accept some spill in exchange for larger savings upstream.
 
-**Cross-ref:** Blackwell principle 6.
-
----
-
-## Pattern L — FP64 used unintentionally
-
-**Signals:**
-- `sm__pipe_fp64_cycles_active.avg.pct_of_peak_sustained_active > 0` in a kernel that "should" be FP32.
-
-**Why:** C/C++ floating-point literals (`1.0`, `0.5`, `3.14`) default to `double`. A `float x = a + 1.0 * b;` promotes `a + 1.0*b` to double.
-
-**First-line fix:** add `f` suffix to all literals: `1.0f`, `0.5f`, `3.14f`. Add `__expf` / `__logf` / `__sinf` variants for transcendentals.
-
-**Cross-ref:** Blackwell principle 8.
+**Cross-ref:** PPU principle 6.
 
 ---
 
 ## Pattern M — Pipeline bubbles (no compute/memory overlap)
 
 **Signals:**
-- PM timeline of `sm__throughput` and `dram__throughput` shows a sawtooth (high compute ↔ high DRAM alternating).
-- `long_scoreboard` stalls high but DRAM throughput also high.
+- PM timeline of `cu__throughput` and `dram__throughput` shows a sawtooth (high compute ↔ high DRAM alternating).
+- `vmem_dependency` stalls high but DRAM throughput also high.
 
 **Why:** kernel loads a tile, computes on it, loads next tile — single-buffered.
 
-**First-line fix:** double-buffer. Use two shared-memory tiles; while computing on tile A, load tile B. `__syncthreads` between phases.
+**First-line fix:** double-buffer. Use two TSM tiles; while computing on tile A, load tile B. `__syncthreads` between phases.
 
 **Deeper fixes:**
-- Multi-stage pipeline (3-4 stages on Blackwell — see Blackwell principle 15). Use `cp.async` / TMA for async loads.
+- Multi-stage pipeline (3-4 stages). Use asynchronous bulk copy API for async loads.
 
-**Cross-ref:** Blackwell principle 15.
+**Cross-ref:** PPU principle 15.
 
 ---
 
 ## Pattern N — Warp divergence
 
+> **SKIP** — This pattern does not apply to acu currently. Detection method will be replaced in a future update.
+
+<!--
 **Signals:**
-- `smsp__thread_inst_executed_per_inst_executed.ratio < 32` (far from the 32 ideal).
+- `pu__thread_inst_executed_per_inst_executed.ratio < 32` (far from the 32 ideal).
 - Branch efficiency metric low in `--page details`.
 - Divergent branches cluster on specific source lines.
 
@@ -322,43 +318,19 @@ If `K < 8`: consider batching multiple iterations' results into a vectorized wri
 - Tree reductions in warps (last few steps have half / quarter / ... active). Use `__shfl_down_sync` to handle cleanly.
 - Boundary handling (a few warps at tensor edge) — not worth fighting.
 
-**Cross-ref:** Blackwell principle 5.
-
----
-
-## Pattern O — Serial dependency chain (few warps, fixed-latency stalls)
-
-**Signals:**
-- `wait` and `short_scoreboard` lead the per-PC samples, while `long_scoreboard` is small: warps wait on their own fixed-latency and shared-memory / MUFU results, not on global memory.
-- `smsp__issue_active.avg.pct_of_peak_sustained_active` low (e.g. < 40%) with only 1-2 warps per scheduler doing the math (`smsp__warps_active.avg.per_cycle_active`; roles of warp-specialized kernels count separately).
-- The hot lines are in a loop whose iterations depend on each other (a recurrence, a scan, a state update), and DRAM throughput is low.
-- Runtime scales with the length of the chain (sequence length, number of steps), not with the amount of parallel work: halving the heads or batch barely changes it.
-
-**Why:** each step needs the previous step's result, and with one math warp per scheduler there is nothing to issue while it waits, so latency, not throughput, sets the time. Often combined with Pattern A (one CTA per independent chain, fewer chains than SMs).
-
-**First-line fix:** give each scheduler independent work:
-- **Split the chain's state across more warps or CTAs** (e.g. along a dimension each step updates independently) so several chains interleave.
-- **Keep the state in registers (or TMEM)** rather than reloading it from shared memory every step: a shared-memory round trip per step is on the critical path.
-
-**Deeper fixes:**
-- Fewer, larger steps (a bigger chunk per iteration), trading parallel work inside a step for fewer serial steps.
-- Move work that does not depend on the chain (precomputation, the inputs of the next step) off the critical path into other warps.
-
-**Exceptions:**
-- Chains that are short or already overlapped by many independent CTAs: then other patterns dominate.
-
-**Cross-ref:** Pattern E (the global-memory variant), Pattern A, Pattern J.
+**Cross-ref:** PPU principle 5.
+-->
 
 ---
 
 ## Ranking template for the final report
 
-When you hand back an optimization plan, rank by `(expected speedup) × (effort ratio)`. NCU's `Est. Speedup` is a starting estimate: check it against the counters it rests on (it can be far off for small grids, bank conflicts or L2 compression) before you rank by it.
+When you hand back an optimization plan, rank by `(expected speedup) × (effort ratio)`. acu's `Est. Speedup` is your best estimator for the rules that report one; for rules without an estimate, rank by the stall share and the metric values that triggered the pattern.
 
-```
+```text
 Priority 1: <pattern> — <concrete fix>
   Evidence: <metric value(s)>
-  NCU Est. Speedup: X%
+  acu Est. Speedup: X%
   Effort: <low / medium / high>
   Why now: <reason this is the highest-leverage fix>
 
